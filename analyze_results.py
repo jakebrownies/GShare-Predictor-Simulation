@@ -4,7 +4,7 @@ import pathlib
 import pandas as pd
 import matplotlib.pyplot as plt
 
-project_root = pathlib.Path(__file__).resolve().parent.parent
+project_root = pathlib.Path(__file__).resolve().parent
 
 simulator_path = str(project_root / "simulator")
 traces = {
