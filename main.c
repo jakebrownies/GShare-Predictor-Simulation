@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 // Gshare predictor
 typedef struct {
@@ -10,21 +11,22 @@ typedef struct {
     uint32_t pht_size;
     uint32_t pht_mask;
     uint8_t *pht;
-    
+
     // core metrics: total branches, misprediction count
     unsigned long long total_branches;
     unsigned long long mispredictions;
-    
+
     // PHT warm-up metrics: (transient vs steady-state)
+    unsigned long long warmup_branches;
     unsigned long long transient_branches;
     unsigned long long transient_mispredictions;
     unsigned long long steady_branches;
     unsigned long long steady_mispredictions;
-    
+
     // PHT aliasing metrics (destructive vs constructive)
     unsigned long long destructive_aliases;
     unsigned long long constructive_aliases;
-    
+
     // tracking arrays
     bool *pht_visited;
     bool *has_writer;
@@ -32,17 +34,18 @@ typedef struct {
 } GSharePredictor;
 
 // Gshare predictor is initialized
-GSharePredictor* gshare_init(uint32_t ghr_bits) {
+GSharePredictor* gshare_init(uint32_t ghr_bits, unsigned long long warmup_branches) {
     GSharePredictor *pred = (GSharePredictor *)malloc(sizeof(GSharePredictor));
     if (!pred) return NULL;
 
     pred->ghr_bits = ghr_bits;
     pred->ghr = 0;
-    pred->pht_size = 1 << ghr_bits;
-    pred->pht_mask = pred->pht_size - 1;
-    
+    pred->pht_size = 1U << ghr_bits;
+    pred->pht_mask = pred->pht_size - 1U;
+
     pred->total_branches = 0;
     pred->mispredictions = 0;
+    pred->warmup_branches = warmup_branches;
     pred->transient_branches = 0;
     pred->transient_mispredictions = 0;
     pred->steady_branches = 0;
@@ -93,9 +96,9 @@ void gshare_update(GSharePredictor *pred, unsigned long pc, bool actual_taken) {
     pred->has_writer[index] = true;
     pred->last_writer_pc[index] = (uint32_t)pc;
 
-    // update branch counters (transient phase is 1st 2000 branches)
+    // update branch counters (transient phase defaults to 1st 2000 branches)
     pred->total_branches++;
-    if (pred->total_branches <= 2000) {
+    if (pred->total_branches <= pred->warmup_branches) {
         pred->transient_branches++;
         if (is_misprediction) pred->transient_mispredictions++;
     } else {
@@ -115,7 +118,7 @@ void gshare_update(GSharePredictor *pred, unsigned long pc, bool actual_taken) {
     }
 
     // update GHR (Global History Register)
-    pred->ghr = ((pred->ghr << 1) | (actual_taken ? 1 : 0)) & pred->pht_mask;
+    pred->ghr = ((pred->ghr << 1) | (actual_taken ? 1U : 0U)) & pred->pht_mask;
 }
 
 // deallocate memory for Gshare
@@ -129,15 +132,30 @@ void gshare_free(GSharePredictor *pred) {
     }
 }
 
-// reads trace file and simulates predictor 
+// reads trace file and simulates predictor
+// Positional: <trace_file> <ghr_bits>
+// Optional flags: [--warmup <branches>] [--penalty <cycles>]
 int main(int argc, char *argv[]) {
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s <trace_file> <ghr_bits>\n", argv[0]);
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <trace_file> <ghr_bits> [--warmup N] [--penalty C]\n", argv[0]);
         return 1;
     }
 
     const char *trace_filename = argv[1];
     int ghr_bits = atoi(argv[2]);
+    unsigned long long warmup_branches = 2000;
+    unsigned long long flush_penalty = 15;
+
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
+            warmup_branches = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--penalty") == 0 && i + 1 < argc) {
+            flush_penalty = strtoull(argv[++i], NULL, 10);
+        } else {
+            fprintf(stderr, "Unknown or incomplete argument: %s\n", argv[i]);
+            return 1;
+        }
+    }
 
     FILE *file = fopen(trace_filename, "r");
     if (!file) {
@@ -145,7 +163,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    GSharePredictor *pred = gshare_init(ghr_bits);
+    GSharePredictor *pred = gshare_init(ghr_bits, warmup_branches);
     if (!pred) {
         fprintf(stderr, "Error initializing predictor\n");
         fclose(file);
@@ -160,24 +178,34 @@ int main(int argc, char *argv[]) {
     fclose(file);
 
     // calculate metrics
-    double misprediction_rate = ((double)pred->mispredictions / pred->total_branches) * 100.0;
-    
-    // PHT Utilization calc
+    double misprediction_rate = pred->total_branches > 0
+        ? ((double)pred->mispredictions / pred->total_branches) * 100.0
+        : 0.0;
+
+    // PHT Utilization & counter saturation distribution
     unsigned long long visited_count = 0;
+    unsigned long long ctr_counts[4] = {0, 0, 0, 0};
     for (uint32_t i = 0; i < pred->pht_size; i++) {
         if (pred->pht_visited[i]) visited_count++;
+        if (pred->pht[i] < 4) ctr_counts[pred->pht[i]]++;
     }
     double pht_utilization = ((double)visited_count / pred->pht_size) * 100.0;
 
     // transient vs steady error rates calc
-    double transient_rate = pred->transient_branches > 0 ? ((double)pred->transient_mispredictions / pred->transient_branches) * 100.0 : 0.0;
-    double steady_rate = pred->steady_branches > 0 ? ((double)pred->steady_mispredictions / pred->steady_branches) * 100.0 : 0.0;
+    double transient_rate = pred->transient_branches > 0
+        ? ((double)pred->transient_mispredictions / pred->transient_branches) * 100.0
+        : 0.0;
+    double steady_rate = pred->steady_branches > 0
+        ? ((double)pred->steady_mispredictions / pred->steady_branches) * 100.0
+        : 0.0;
 
-    // estimated IPC calc (assumes 4 instructions per branch, 15-cycle mispredict penalty)
+    // estimated IPC calc (assumes 4 instructions per branch, configurable flush_penalty)
     unsigned long long total_instructions = pred->total_branches * 4;
-    unsigned long long stall_cycles = pred->mispredictions * 15;
+    unsigned long long stall_cycles = pred->mispredictions * flush_penalty;
     unsigned long long execution_cycles = total_instructions + stall_cycles;
-    double estimated_ipc = (double)total_instructions / execution_cycles;
+    double estimated_ipc = execution_cycles > 0
+        ? (double)total_instructions / execution_cycles
+        : 0.0;
 
     // print output for analyze_results.py script to parse
     printf("GHR_Bits:%d,"
@@ -188,7 +216,11 @@ int main(int argc, char *argv[]) {
            "Constructive_Aliases:%llu,"
            "Transient_Rate:%.4f%%,"
            "Steady_Rate:%.4f%%,"
-           "Estimated_IPC:%.4f\n",
+           "Estimated_IPC:%.4f,"
+           "Ctr0_StrongNT:%llu,"
+           "Ctr1_WeakNT:%llu,"
+           "Ctr2_WeakT:%llu,"
+           "Ctr3_StrongT:%llu\n",
            pred->ghr_bits,
            pred->total_branches,
            misprediction_rate,
@@ -197,7 +229,11 @@ int main(int argc, char *argv[]) {
            pred->constructive_aliases,
            transient_rate,
            steady_rate,
-           estimated_ipc);
+           estimated_ipc,
+           ctr_counts[0],
+           ctr_counts[1],
+           ctr_counts[2],
+           ctr_counts[3]);
 
     gshare_free(pred);
     return 0;
